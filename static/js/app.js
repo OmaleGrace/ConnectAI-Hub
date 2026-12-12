@@ -138,7 +138,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     list.appendChild(button);
   });
-  if (!list.children.length) list.closest(".aside-card")?.remove();
+  if (!list.children.length) list.closest(".drawer-section")?.remove();
 });
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -158,7 +158,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const box=document.getElementById("chatMessages"), input=document.getElementById("chatInput");
     const button=document.getElementById("sendButton"), errorBox=document.getElementById("chatError");
     if(input.dataset.initialPrompt){input.value=input.dataset.initialPrompt;input.focus();}
-    const empty=document.getElementById("chatEmpty");
     const escapeHTML=value=>value.replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
     const formatAnswer=value=>renderMarkdown(value);
     const regenerateButton=document.getElementById("regenerateLast");
@@ -169,7 +168,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const ok=document.execCommand("copy");area.remove();if(!ok)throw new Error("copy failed");
     };
     const addMessage=(role,text,pending=false,messageId=0)=>{
-      if(empty) empty.remove();
+      box.querySelector("#chatEmpty")?.remove();
       const bubble=document.createElement("div");bubble.className="chat-bubble "+role+(pending?" pending":"");bubble.dataset.messageText=text;if(messageId)bubble.dataset.messageId=String(messageId);
       const label=document.createElement("small");label.textContent=role==="user"?"You":"ConnectAI assistant";
       const body=document.createElement("div");if(role==="model"&&!pending)body.innerHTML=formatAnswer(text);else body.textContent=text;
@@ -240,7 +239,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const url=URL.createObjectURL(blob);const link=document.createElement("a");
       link.href=url;link.download=`connectai-${slug}-conversation.md`;link.click();URL.revokeObjectURL(url);
     });
-    if(regenerateButton)regenerateButton.addEventListener("click",async()=>{if(regenerateButton.disabled)return;regenerateButton.disabled=true;regenerateButton.textContent="Regenerating…";errorBox.hidden=true;const old=[...box.querySelectorAll(".chat-bubble.model")];const previous=old[old.length-1];const pending=addMessage("model","Generating a fresh answer…",true);try{const response=await fetch(`/api/modules/${encodeURIComponent(slug)}/regenerate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({csrf_token:csrf})});const text=await response.text();if(!response.ok)throw new Error(text||"Unable to regenerate this answer.");const data=JSON.parse(text);pending.remove();if(previous)previous.remove();addMessage("model",data.answer||"No response was returned.");}catch(err){pending.remove();errorBox.textContent=err.message||"Regeneration failed.";errorBox.hidden=false;}finally{regenerateButton.textContent="Regenerate answer";refreshRegenerate();}});
+    if(regenerateButton)regenerateButton.addEventListener("click",async()=>{if(regenerateButton.disabled)return;regenerateButton.disabled=true;regenerateButton.textContent="Regenerating…";errorBox.hidden=true;const old=[...box.querySelectorAll(".chat-bubble.model")];const previous=old[old.length-1];const pending=addMessage("model","Generating a fresh answer…",true);try{const response=await fetch(`/api/modules/${encodeURIComponent(slug)}/regenerate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({csrf_token:csrf})});const text=await response.text();if(!response.ok)throw new Error(text||"Unable to regenerate this answer.");const data=JSON.parse(text);pending.remove();if(previous)previous.remove();addMessage("model",data.answer||"No response was returned.");}catch(err){pending.remove();errorBox.textContent=err.message||"Regeneration failed.";errorBox.hidden=false;}finally{regenerateButton.textContent="Regenerate last answer";refreshRegenerate();}});
     const clearButton=document.getElementById("clearChat");
     if(clearButton) clearButton.addEventListener("click",async()=>{
       if(!confirm("Clear this module's saved conversation? This cannot be undone."))return;
@@ -316,7 +315,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }catch(err){
         pending.remove();errorBox.textContent=err.message||"Something went wrong. Please try again.";errorBox.hidden=false;
       }finally{
-        button.disabled=false;button.textContent="Send message ↗";input.focus();
+        button.disabled=false;button.textContent="Send ↗";input.focus();
       }
     });
   }
@@ -409,4 +408,152 @@ document.querySelectorAll('[data-live-form]').forEach((form) => {
   });
   form.addEventListener("submit", () => setTimeout(fit, 0));
   fit();
+})();
+
+
+// Collapsible panels on the assistant page: one open at a time, closed by default.
+(() => {
+  const buttons = [...document.querySelectorAll(".toolbar-btn[data-panel]")];
+  if (!buttons.length) return;
+  const panels = buttons.map((b) => document.getElementById(b.dataset.panel)).filter(Boolean);
+  const closeAll = () => {
+    panels.forEach((p) => { p.hidden = true; });
+    buttons.forEach((b) => { b.setAttribute("aria-expanded", "false"); b.classList.remove("open"); });
+  };
+  buttons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const panel = document.getElementById(button.dataset.panel);
+      if (!panel) return;
+      const wasOpen = !panel.hidden;
+      closeAll();
+      if (!wasOpen) {
+        panel.hidden = false;
+        button.setAttribute("aria-expanded", "true");
+        button.classList.add("open");
+      }
+    });
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAll(); });
+  // Choosing a starter or an idea closes the panel so the composer is back in view.
+  document.addEventListener("click", (e) => {
+    if (e.target.closest(".starter-list button, .quick-prompt")) closeAll();
+  });
+})();
+
+// Voice recorder: speak instead of typing. Any <button data-voice-target="inputId"> turns
+// that field into a dictation field. Uses the browser's built-in speech recognition, so no
+// audio is stored by ConnectAI Hub and no server change is needed.
+(() => {
+  const buttons = [...document.querySelectorAll("[data-voice-target]")];
+  if (!buttons.length) return;
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const langSelect = document.getElementById("voiceLang");
+  const bar = document.getElementById("voiceStatus");
+  const barText = document.getElementById("voiceStatusText");
+  const timerEl = document.getElementById("voiceTimer");
+  const stopBtn = document.getElementById("voiceStop");
+  const errorBox = document.getElementById("chatError");
+  const LANG_KEY = "connectai-voice-lang";
+
+  let savedLang = "en-NG";
+  try { savedLang = localStorage.getItem(LANG_KEY) || savedLang; } catch (_) {}
+  if (langSelect) {
+    langSelect.value = [...langSelect.options].some((o) => o.value === savedLang) ? savedLang : "en-NG";
+    langSelect.addEventListener("change", () => { try { localStorage.setItem(LANG_KEY, langSelect.value); } catch (_) {} });
+  }
+
+  if (!Recognition) {
+    buttons.forEach((b) => {
+      b.disabled = true;
+      b.title = "Voice input isn’t supported in this browser. Try Chrome, Edge or Safari.";
+      b.setAttribute("aria-label", b.title);
+    });
+    return;
+  }
+
+  let active = null; // { rec, button, field, base, timer, started }
+  const showError = (message) => {
+    if (!errorBox) return;
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+  };
+  const fmt = (sec) => Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  const grow = (field) => field.dispatchEvent(new Event("input", { bubbles: true }));
+
+  const finish = () => {
+    if (!active) return;
+    clearInterval(active.timer);
+    active.button.classList.remove("recording");
+    active.button.setAttribute("aria-label", "Start voice recording");
+    active.button.querySelector("span").textContent = "🎤";
+    if (bar) bar.hidden = true;
+    active = null;
+  };
+
+  const stop = (discard) => {
+    if (!active) return;
+    if (discard === true) active.discard = true; // message already sent: don't write text back into the field
+    try { active.rec.stop(); } catch (_) { finish(); }
+  };
+
+  const start = (button) => {
+    const field = document.getElementById(button.dataset.voiceTarget);
+    if (!field) return;
+    if (active) { const same = active.button === button; stop(); if (same) return; }
+    if (errorBox) errorBox.hidden = true;
+    const rec = new Recognition();
+    rec.lang = (langSelect && langSelect.value) || "en-NG";
+    rec.continuous = true;
+    rec.interimResults = true;
+    const prefix = field.value && !/\s$/.test(field.value) ? field.value + " " : field.value;
+    const state = { rec, button, field, base: prefix, started: Date.now(), timer: null, heard: false };
+    let finalText = "";
+    rec.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const r = event.results[i];
+        if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript;
+      }
+      state.heard = true;
+      const max = field.maxLength > 0 ? field.maxLength : 8000;
+      field.value = (state.base + finalText + interim).slice(0, max);
+      grow(field);
+    };
+    rec.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        showError("Microphone access is blocked. Allow the microphone for this site in your browser settings, then try again.");
+      } else if (event.error === "no-speech") {
+        showError("I didn’t hear anything. Check your microphone and try again.");
+      } else if (event.error === "audio-capture") {
+        showError("No microphone was found on this device.");
+      } else if (event.error === "network") {
+        showError("Voice input needs an internet connection.");
+      } else if (event.error !== "aborted") {
+        showError("Voice input stopped unexpectedly. Please try again.");
+      }
+    };
+    rec.onend = () => {
+      if (active && active.rec === rec) {
+        if (active.discard) { finish(); return; }
+        field.value = (state.base + finalText).trimEnd().slice(0, field.maxLength > 0 ? field.maxLength : 8000);
+        grow(field);
+        field.focus();
+        finish();
+      }
+    };
+    try { rec.start(); } catch (_) { showError("Voice input couldn’t start. Please try again."); return; }
+    active = state;
+    button.classList.add("recording");
+    button.setAttribute("aria-label", "Stop voice recording");
+    button.querySelector("span").textContent = "⏹";
+    if (bar) { bar.hidden = false; barText.textContent = "Listening… speak now"; timerEl.textContent = "0:00"; }
+    state.timer = setInterval(() => { if (timerEl) timerEl.textContent = fmt(Math.floor((Date.now() - state.started) / 1000)); }, 500);
+  };
+
+  buttons.forEach((button) => button.addEventListener("click", () => start(button)));
+  if (stopBtn) stopBtn.addEventListener("click", () => stop());
+  // Never keep listening while a message is being sent or when the tab is hidden.
+  document.getElementById("chatForm")?.addEventListener("submit", () => stop(true));
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+  window.addEventListener("pagehide", () => stop());
 })();

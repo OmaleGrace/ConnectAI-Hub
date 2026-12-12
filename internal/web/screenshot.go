@@ -118,7 +118,32 @@ func chromeArgs(dir, proxyAddr, target, out string, opt shotOptions) []string {
 	if strings.EqualFold(os.Getenv("CHROME_NO_SANDBOX"), "true") || os.Getenv("CHROME_NO_SANDBOX") == "1" {
 		args = append(args, "--no-sandbox")
 	}
+	args = append(args, extraChromeArgs(os.Getenv("CHROME_EXTRA_ARGS"))...)
 	return append(args, target)
+}
+
+// extraChromeArgs lets the server operator add flags some hosts need (for example
+// "--no-zygote --single-process" on very small containers) without changing code. Flags
+// that would weaken the safety model (proxy, DNS, remote debugging, profile location,
+// web security, file access) are ignored.
+func extraChromeArgs(raw string) []string {
+	var out []string
+	for _, a := range strings.Fields(raw) {
+		l := strings.ToLower(a)
+		if !strings.HasPrefix(l, "--") {
+			continue
+		}
+		blocked := false
+		for _, bad := range []string{"--proxy", "--host-resolver", "--remote-debugging", "--user-data-dir", "--disable-web-security", "--allow-file-access", "--screenshot", "--headless", "--user-agent", "--load-extension", "--enable-automation", "--no-proxy"} {
+			if strings.HasPrefix(l, bad) {
+				blocked = true
+			}
+		}
+		if !blocked {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // captureScreenshot returns a JPEG of the page.
@@ -291,6 +316,10 @@ func (s *Server) openWebToolURL(w http.ResponseWriter, r *http.Request) {
 	if raw != "" && !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
+	if !webAccessEnabled() {
+		s.renderWebToolError(w, r, u, raw, "Web access is turned off on this server.")
+		return
+	}
 	if !s.allowRate(fmt.Sprintf("web-tool:%d", u.ID), 12, 10*time.Minute) {
 		s.renderWebToolError(w, r, u, raw, "Please wait a few minutes before opening another URL.")
 		return
@@ -308,6 +337,11 @@ func (s *Server) openWebToolURL(w http.ResponseWriter, r *http.Request) {
 		ScreenshotReady: screenshotsAvailable(),
 	}
 	if r.FormValue("screenshot") == "on" {
+		if !s.allowRate(fmt.Sprintf("shot:%d", u.ID), 8, 10*time.Minute) {
+			data.ScreenshotError = "Screenshot limit reached; please wait a few minutes."
+			s.render(w, "web-tools.html", data)
+			return
+		}
 		opt := shotOptions{Mobile: r.FormValue("viewport") == "mobile", FullPage: r.FormValue("full_page") == "on"}
 		shotCtx, shotCancel := context.WithTimeout(r.Context(), screenshotTimeout+5*time.Second)
 		jpg, shotErr := captureScreenshot(shotCtx, raw, opt)
